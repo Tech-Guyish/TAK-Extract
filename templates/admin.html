@@ -959,7 +959,15 @@
                 method: 'POST', headers: csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: '{}',
             }).then(function (r) { return r.json(); }).then(function (d) {
-                if (d.ok) {
+                if (d.ok && d.unverified) {
+                    // Reached, but something it checks could not be checked.
+                    // Not "Connected": the badge is what gets trusted before
+                    // an export, and a check that raised says nothing about
+                    // the thing it was checking.
+                    setConnStatus('warn', 'Not fully checked',
+                        'Reached the database, but: ' + (d.notes || []).join('; ') +
+                        '  -  click to re-check.');
+                } else if (d.ok) {
                     setConnStatus('ok', 'Connected',
                         'The saved settings reached the TAK Server database. Click to re-check.');
                 } else {
@@ -984,7 +992,13 @@
                 method: 'POST', headers: csrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(settingsForm()),
             }).then(function (r) { return r.json(); }).then(function (d) {
-                showMsg(msg, d.ok, d.ok ? 'Connection OK.' : d.error);
+                showMsg(msg, d.ok && !d.unverified,
+                        d.ok
+                            ? (d.unverified
+                                ? 'Reached the database, but: '
+                                  + (d.notes || []).join('; ')
+                                : 'Connection OK.')
+                            : d.error);
             });
         });
 

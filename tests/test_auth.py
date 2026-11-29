@@ -9,6 +9,7 @@ AUTH_MODE is read as a module-level constant at import time (see app.py),
 so each mode's scenarios run in their own subprocess rather than trying to
 reload the module in-process. Run with: python tests/test_auth.py
 """
+import ast
 import os
 import subprocess
 import sys
@@ -1610,6 +1611,21 @@ assert d['ok'] is False and 'saved password' not in d['error'], d   # attempted 
 d = c.post('/api/admin/test-connection', json={}, headers=H).get_json()
 assert d['ok'] is False and 'saved password' not in d['error'], d   # the saved target: attempted
 
+# A pg_hba rejection is the one failure this topology reliably produces,
+# and psycopg2 reports it by quoting an address that appears nowhere in
+# this app's settings - the container's own address on the Docker bridge.
+# The database's words are kept verbatim; the hint is appended.
+hint = app.connection_hint(Exception(
+    'connection to server at "172.24.0.1", port 5432 failed: FATAL:  '
+    'no pg_hba.conf entry for host "172.24.0.2", user "takextract", '
+    'database "cot", no encryption'))
+assert 'connect-database.sh' in hint, hint
+assert 'recreated' in hint, hint
+assert app.connection_hint(Exception('password authentication failed for user "x"'))
+assert app.connection_hint(Exception('Connection refused'))
+# Anything else gets no invented advice.
+assert app.connection_hint(Exception('some other failure')) == ''
+
 # verify-hash: a verifier gets the record, not the exporter's IP or the chain hashes
 app.audit('authenticated: admin', '10.9.8.7', {'case_id': 'C'}, 'package', 3, 'generated', package_hash='ab' * 32)
 d = c.post('/api/verify-hash', json={'hash': 'ab' * 32}, headers=H).get_json()
@@ -1620,6 +1636,63 @@ assert m['actor'] == 'authenticated: admin' and m['package_sha256'] == 'ab' * 32
 print('OK')
 """, local_env())
 check("review follow-ups: test-connection refuses to send the saved password to a different target; verify-hash withholds client_ip and chain hashes",
+      r.returncode == 0 and "OK" in r.stdout)
+if r.returncode != 0:
+    print(r.stdout, r.stderr)
+
+r = run("""
+import app, re
+
+# A stand-in database that connects, answers SELECT 1, and then fails the
+# two checks that come after it - the shape a restricted account produces.
+class Cur:
+    def __init__(self, o): self.o = o
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, args=None):
+        self.o.ran.append(sql)
+        if 'SELECT 1' in sql: return
+        raise RuntimeError('permission denied for ' + sql.split()[-1])
+    def fetchone(self): raise AssertionError('should not be reached')
+class Conn:
+    def __init__(self, o): self.o = o
+    def cursor(self): return Cur(self.o)
+    def rollback(self): self.o.rollbacks += 1
+    def close(self): pass
+class Fake:
+    def __init__(self): self.ran, self.rollbacks = [], 0
+    def __call__(self, **kw): return Conn(self)
+
+f = Fake()
+real = app.psycopg2.connect
+app.psycopg2.connect = f
+try:
+    c = app.app.test_client()
+    login(c, data={'username': 'admin', 'password': 'adminpass12345'})
+    H = {'X-CSRFToken': re.search(r'name="csrf-token" content="([^"]+)"',
+                                  c.get('/admin').data.decode()).group(1)}
+    d = c.post('/api/admin/test-connection', json={}, headers=H).get_json()
+finally:
+    app.psycopg2.connect = real
+
+# Reached the database, so not a failure - but nothing it checks was
+# actually checked, and that must not be reported as "Connected".
+assert d['ok'] is True, d
+assert d['unverified'] is True, d
+assert len(d['notes']) == 2, d
+assert any('PostGIS' in n for n in d['notes']), d
+assert any('cot_router' in n for n in d['notes']), d
+
+# Both probes ran. Before each got its own transaction, the first failure
+# left the connection in a failed state and the second raised
+# InFailedSqlTransaction - one real fault arriving as two unrelated ones.
+assert f.rollbacks >= 2, f.rollbacks
+assert sum('pg_extension' in s for s in f.ran) == 1, f.ran
+assert sum('cot_router' in s for s in f.ran) == 1, f.ran
+print('OK')
+""", local_env())
+check("a connection check that could not run reports 'not fully checked' "
+      "rather than 'Connected', and one failed probe no longer poisons the next",
       r.returncode == 0 and "OK" in r.stdout)
 if r.returncode != 0:
     print(r.stdout, r.stderr)
@@ -2088,6 +2161,130 @@ if _r.returncode != 0:
 _app_src = open(os.path.join(REPO, "app.py"), encoding="utf-8").read()
 check("no hardcoded bind port is left in app.py",
       "port=5000" not in _app_src and _app_src.count("int(LISTEN_PORT)") == 2)
+
+
+# ---------------------------------------------------------------------------
+# Safety rails on database access
+# ---------------------------------------------------------------------------
+# Before these existed there was no database-side bound of any kind: the
+# only limit was gunicorn killing the worker at 300s, which gives the
+# browser a bare "Failed to fetch" and takes one of two workers with it.
+r = run("""
+import app, psycopg2
+
+# What actually reaches libpq. The timeout rides on the connection's
+# `options` rather than SET LOCAL, because exports._rollback_and_restart()
+# rolls back mid-export and a SET LOCAL would be discarded with it.
+seen = {}
+real = psycopg2.connect
+def spy(**kw):
+    seen.clear(); seen.update(kw)
+    raise RuntimeError('stopped before connecting')
+psycopg2.connect = spy
+try:
+    for arg, expect in [
+        (None, None),
+        (app.BROWSE_STATEMENT_TIMEOUT_MS, '-c statement_timeout=15000'),
+        (app.EXPORT_STATEMENT_TIMEOUT_MS, '-c statement_timeout=240000'),
+    ]:
+        try:
+            app.get_connection(arg)
+        except RuntimeError:
+            pass
+        assert seen.get('options') == expect, (arg, seen.get('options'))
+    assert seen.get('connect_timeout') == 5
+finally:
+    psycopg2.connect = real
+
+# Both must abort BEFORE gunicorn kills the worker, or the whole point is
+# lost - Postgres raising something catchable is the entire mechanism.
+# Parsed without a regex on purpose: this snippet is embedded in a
+# normal (non-raw) string, so every backslash would need doubling and
+# one slip silently changes what is matched.
+gconf = open('gunicorn.conf.py', encoding='utf-8').read()
+tline = [l for l in gconf.splitlines()
+         if l.strip().startswith('timeout') and 'getenv' in l]
+assert tline, 'could not find gunicorn timeout'
+worker_kill = int(''.join(c for c in tline[0].split('or')[-1] if c.isdigit()))
+assert worker_kill == 300, worker_kill
+assert app.BROWSE_STATEMENT_TIMEOUT_MS / 1000 < worker_kill
+assert app.EXPORT_STATEMENT_TIMEOUT_MS / 1000 < worker_kill
+assert worker_kill - app.EXPORT_STATEMENT_TIMEOUT_MS / 1000 >= 60
+
+# A timeout must read as something to act on, not psycopg2's wording.
+qc = psycopg2.errors.QueryCanceled('canceling statement due to statement timeout')
+msg = app.db_error_text(qc, app.BROWSE_STATEMENT_TIMEOUT_MS)
+assert '15 seconds' in msg, msg
+assert 'Narrow the time window' in msg, msg
+assert 'canceling statement' not in msg, msg
+assert '240 seconds' in app.db_error_text(qc, app.EXPORT_STATEMENT_TIMEOUT_MS)
+# Everything else keeps its own text - these routes are admin-only and the
+# real error is the point of them.
+assert app.db_error_text(ValueError('boom'), 15000) == 'ValueError: boom'
+print('OK')
+""", local_env())
+check("statement timeouts: carried on the connection, below gunicorn's worker "
+      "kill, and a timeout explains itself",
+      r.returncode == 0 and "OK" in r.stdout)
+if r.returncode != 0:
+    print(r.stdout, r.stderr)
+
+r = run("""
+import app
+BOX = {'north': 40, 'south': 37, 'west': -78, 'east': -72}
+def P(start, end):
+    d = dict(BOX); d['start'] = start; d['end'] = end
+    return app.parse_params(d)
+
+# A window far wider than anything this page can draw is still accepted,
+# because every route here has to be able to describe an export and
+# exports are uncapped. The statement timeout is what bounds these now.
+assert P('2026-11-24T00:00', '2026-11-25T00:00')[0] is not None
+assert P('2021-01-01T00:00', '2026-11-25T00:00')[0] is not None
+
+# A time Postgres would accept but fromisoformat would not must not start
+# failing here either.
+assert P('aaa', 'zzz')[0] is not None
+
+# The checks that were already there must be untouched.
+assert 'before end' in P('2026-11-25T00:00', '2026-11-24T00:00')[1]
+d = dict(BOX); d['north'] = 30
+d['start'] = '2026-11-24T00:00'; d['end'] = '2026-11-25T00:00'
+assert 'north edge' in app.parse_params(d)[1]
+print('OK')
+""", local_env())
+check("a window wider than this page can draw is still accepted, because "
+      "every route here has to describe an uncapped export",
+      r.returncode == 0 and "OK" in r.stdout)
+if r.returncode != 0:
+    print(r.stdout, r.stderr)
+
+# Named per route rather than counted. Counting is exactly what let a
+# 7-day cap spread onto four of these unnoticed while the total stayed
+# plausible - and on /api/channels a refusal does not withhold an answer,
+# it destroys one: the Export page keeps the channel selection in the
+# checklist and replaces the checklist with the error text.
+_TAKES_WINDOW = {
+    "channels_available", "count", "preview_file", "trails",
+    "export_locations", "export_package",
+}
+_tree = ast.parse(open(os.path.join(REPO, "app.py"), encoding="utf-8").read())
+_takes_window, _capped = set(), {}
+for _node in ast.walk(_tree):
+    if not isinstance(_node, ast.FunctionDef):
+        continue
+    for _sub in ast.walk(_node):
+        if (isinstance(_sub, ast.Call)
+                and getattr(_sub.func, "id", "") == "parse_params"):
+            _takes_window.add(_node.name)
+            if len(_sub.args) > 1:
+                _capped[_node.name] = ast.unparse(_sub.args[1])
+
+check("every route taking a time window is named here, and none of them "
+      "caps it", _takes_window == _TAKES_WINDOW and not _capped)
+if _takes_window != _TAKES_WINDOW or _capped:
+    print(f"       routes={sorted(_takes_window)}")
+    print(f"       expected={sorted(_TAKES_WINDOW)} capped={_capped}")
 
 
 print()

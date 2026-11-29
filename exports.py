@@ -49,6 +49,12 @@ POSITION_FILTER = """
     AND servertime <  %s::timestamptz
     AND event_pt IS NOT NULL
     AND NOT (ST_Y(event_pt) = 0 AND ST_X(event_pt) = 0)
+    -- A coordinate can also be NaN, which the (0,0) guard above does not
+    -- catch: in Postgres NaN = NaN is TRUE, so NaN is not caught by = 0
+    -- and not by IS NULL. <> 'NaN'::float8 works because of that same
+    -- quirk - false for NaN, true for every real coordinate.
+    AND ST_Y(event_pt) <> 'NaN'::float8
+    AND ST_X(event_pt) <> 'NaN'::float8
     AND event_pt && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
     AND cot_type <> 'b-t-f'
 """

@@ -556,7 +556,25 @@ def get_theme():
     return "system"
 
 
-def get_connection():
+# How long a query may run before Postgres aborts it, chosen by what the
+# request is for. Both sit BELOW gunicorn's own timeout (gunicorn.conf.py)
+# deliberately: whichever fires first decides what the user sees. Postgres
+# aborting raises QueryCanceled, which a route can catch and explain;
+# gunicorn firing kills the worker outright and the browser gets a bare
+# "Failed to fetch" with nothing to act on. Before this, there was no
+# database-side bound at all - only that worker kill.
+#
+# BROWSE is for anything a person is sitting and waiting on. A real 24h
+# window measures ~60ms, so 15s is ~250x headroom; past that something is
+# wrong and the operator should be told rather than left watching.
+#
+# EXPORT is generous because exports legitimately run long - that is why
+# gunicorn's own timeout was raised from 30s in the first place.
+BROWSE_STATEMENT_TIMEOUT_MS = 15_000
+EXPORT_STATEMENT_TIMEOUT_MS = 240_000
+
+
+def get_connection(statement_timeout_ms=None):
     """Open a fresh connection to the TAK database, using whatever
     credentials are currently persisted in app_settings (falling back to
     the .env-seeded values on first run, before an admin has ever saved
@@ -582,7 +600,17 @@ def get_connection():
     System page yet. Every caller already catches this the same way it
     catches a real connection failure (see each /api/... route below), so
     this surfaces as a clear "not configured yet" message wherever it's
-    tried, instead of psycopg2 failing to even resolve an empty hostname."""
+    tried, instead of psycopg2 failing to even resolve an empty hostname.
+
+    statement_timeout_ms is applied through libpq's `options`, which sets
+    it for the whole SESSION, rather than `SET LOCAL`, which would scope it
+    to one transaction. That is deliberate and it matters here:
+    exports._rollback_and_restart() rolls the snapshot back and begins a
+    new transaction when an optional statement fails, and a SET LOCAL would
+    be discarded by exactly that rollback - silently removing the bound
+    from the rest of a long export. Session scope IS request scope here,
+    because connections are never pooled (see above) and are closed when
+    the request ends."""
     host = get_setting("db_host", "DB_HOST")
     user = get_setting("db_user", "DB_USER")
     if not host or not user:
@@ -590,6 +618,9 @@ def get_connection():
             "TAK Server database connection isn't configured yet - an admin "
             "needs to set it from the System page."
         )
+    extra = {}
+    if statement_timeout_ms:
+        extra["options"] = f"-c statement_timeout={int(statement_timeout_ms)}"
     return psycopg2.connect(
         host=host,
         port=get_setting("db_port", "DB_PORT", default="5432"),
@@ -597,7 +628,31 @@ def get_connection():
         user=user,
         password=get_setting("db_password", "DB_PASSWORD"),
         connect_timeout=5,
+        **extra,
     )
+
+
+def db_error_text(e, timeout_ms=None):
+    """An error from the TAK database, in words an operator can act on.
+
+    Only the statement timeout is translated. psycopg2 reports it as
+    "canceling statement due to statement timeout", which says what the
+    database did but nothing about what the person should do differently -
+    and before the timeouts existed this case could not arise at all, so
+    nothing anywhere explains it.
+
+    Everything else keeps its own text verbatim. These routes are all
+    admin-only, and showing the database's real error is the point of
+    them - it is why the py/stack-trace-exposure alerts on this file were
+    dismissed rather than fixed."""
+    if isinstance(e, psycopg2.errors.QueryCanceled):
+        seconds = int(timeout_ms / 1000) if timeout_ms else None
+        after = f" after {seconds} seconds" if seconds else ""
+        return (
+            f"The database was still working{after}, so the query was "
+            "stopped. Narrow the time window or the area and try again."
+        )
+    return f"{type(e).__name__}: {e}"
 
 
 def get_db_timezone(conn):
@@ -1337,6 +1392,16 @@ def require_role(*roles, api=False):
 # Request handling helpers
 # ---------------------------------------------------------------------------
 
+# No window cap here, deliberately. Every route on this page has to be
+# able to describe an export, and exports are uncapped - so a cap would
+# refuse to answer about a window the exporter will happily run.
+#
+# /api/channels is the one that made this concrete. A refusal there does
+# not withhold an answer, it destroys one: the page replaces the channel
+# checklist with the error text, and the selection used to live in that
+# checklist. The statement timeout above is the bound that belongs here -
+# it limits how long a query may run, which is the actual hazard, rather
+# than guessing which windows are too wide.
 def parse_params(data):
     """Validate incoming query parameters. Returns (params, error_message)."""
     try:
@@ -1602,7 +1667,7 @@ def extent():
     for window in ["7 days", "90 days", None]:
         time_filter = f"AND servertime > now() - interval '{window}'" if window else ""
         try:
-            with get_connection() as conn:
+            with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SHOW timezone;")
                     db_timezone = cur.fetchone()[0]
@@ -1637,7 +1702,7 @@ def extent():
                             "db_timezone": db_timezone,
                         })
         except Exception as e:
-            return jsonify({"error": f"{type(e).__name__}: {e}"})
+            return jsonify({"error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
     return jsonify({"error": "no position data found"})
 
@@ -1693,11 +1758,11 @@ def channels_available():
         return jsonify({"error": err})
 
     try:
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             rows = available_channels(conn, params)
         return jsonify([{"bitpos": bitpos, "name": name} for bitpos, name in rows])
     except Exception as e:
-        return jsonify({"error": f"{type(e).__name__}: {e}"})
+        return jsonify({"error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
 
 @app.route("/api/count", methods=["POST"])
@@ -1716,7 +1781,7 @@ def count():
     sql = exports.count_sql(chan_and)
 
     try:
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, filter_args(params) + tuple(chan_params))
                 total, uids, personnel, equipment, infra, objects = cur.fetchone()
@@ -1730,7 +1795,7 @@ def count():
             "map_objects": objects,
         })
     except Exception as e:
-        return jsonify({"error": f"{type(e).__name__}: {e}"})
+        return jsonify({"error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
 
 @app.route("/api/preview", methods=["POST"])
@@ -1783,7 +1848,7 @@ def preview_file():
                   detail=f"unknown filename: {detail_safe(filename)}")
             return jsonify({"error": "unknown or non-previewable filename"}), 400
 
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             window_timezone = get_db_timezone(conn)
             with conn.cursor() as cur:
                 cur.execute(sql, query_params)
@@ -1791,7 +1856,7 @@ def preview_file():
                 rows = cur.fetchmany(5)
     except Exception as e:
         audit(actor, client_ip, params, "preview", 0, "error", detail=f"{type(e).__name__}: {e}")
-        return jsonify({"error": f"{type(e).__name__}: {e}"})
+        return jsonify({"error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
     serializable_rows = [
         [v if v is None or isinstance(v, (str, int, float, bool)) else str(v) for v in row]
@@ -1840,12 +1905,12 @@ def trails():
         ORDER BY uid, servertime;
     """
     try:
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, filter_args(params))
                 rows = cur.fetchall()
     except Exception as e:
-        return jsonify({"error": f"{type(e).__name__}: {e}"})
+        return jsonify({"error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
     devices = {}
     for uid, lat, lon, servertime in rows:
@@ -1874,7 +1939,7 @@ def trails():
     shape_outlines = []
     try:
         type_clause = " OR ".join("cot_type LIKE %s" for _ in exports.MAP_OBJECT_PATTERNS)
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             with conn.cursor() as cur:
                 cur.execute(f"""
                     SELECT DISTINCT ON (uid) uid, cot_type,
@@ -1927,7 +1992,7 @@ def export_locations():
     chan_and, chan_params = exports.channel_where_clause("r.groups", channels, prefix="AND")
 
     try:
-        with get_connection() as conn:
+        with get_connection(EXPORT_STATEMENT_TIMEOUT_MS) as conn:
             window_timezone = get_db_timezone(conn)
             with conn.cursor() as cur:
                 cur.execute(single_csv_sql(chan_and), filter_args(params) + tuple(chan_params))
@@ -1945,7 +2010,7 @@ def export_locations():
     except Exception as e:
         audit(actor, client_ip, params, "locations", 0, "failed",
               detail=f"{type(e).__name__}: {e}", requested_for=req_for)
-        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+        return jsonify({"error": db_error_text(e, EXPORT_STATEMENT_TIMEOUT_MS)}), 500
 
     if not rows:
         audit(actor, client_ip, params, "locations", 0, "empty",
@@ -2017,7 +2082,7 @@ def export_package():
         schema_baseline = None
 
     try:
-        with get_connection() as conn:
+        with get_connection(EXPORT_STATEMENT_TIMEOUT_MS) as conn:
             window_timezone = get_db_timezone(conn)
             zip_bytes, summary = exports.build_package(
                 conn, params, safe_case, actor, APP_VERSION,
@@ -2029,7 +2094,7 @@ def export_package():
     except Exception as e:
         audit(actor, client_ip, params, "package", 0, "failed",
               detail=f"{type(e).__name__}: {e}", requested_for=req_for)
-        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+        return jsonify({"error": db_error_text(e, EXPORT_STATEMENT_TIMEOUT_MS)}), 500
 
     package_hash = hashlib.sha256(zip_bytes).hexdigest()
 
@@ -2644,12 +2709,12 @@ def source_identity_check():
     is why this reports both values and says what it cannot tell.
     """
     try:
-        with get_connection() as conn:
+        with get_connection(BROWSE_STATEMENT_TIMEOUT_MS) as conn:
             context = {}
             exports.read_source_identity(conn, context)
             now = exports.source_identity(context)
     except Exception as e:
-        return jsonify({"checked": False, "error": f"{type(e).__name__}: {e}"})
+        return jsonify({"checked": False, "error": db_error_text(e, BROWSE_STATEMENT_TIMEOUT_MS)})
 
     seen = recent_source_identities()
     newest = seen[0] if seen else None
@@ -2707,10 +2772,10 @@ def schema_check():
     import dbcheck
     try:
         baseline, baseline_row = dbcheck.load_baseline(AUDIT_DB)
-        with get_connection() as conn:
+        with get_connection(EXPORT_STATEMENT_TIMEOUT_MS) as conn:
             fp = dbcheck.fingerprint(conn)
     except Exception as e:
-        return jsonify({"checked": False, "error": f"{type(e).__name__}: {e}"})
+        return jsonify({"checked": False, "error": db_error_text(e, EXPORT_STATEMENT_TIMEOUT_MS)})
 
     changes = dbcheck.diff_fingerprint(baseline, fp)
     verdict = dbcheck._worst([c["status"] for c in changes]) if changes else dbcheck.OK
@@ -2740,10 +2805,10 @@ def schema_check_approve():
     if not who:
         return jsonify({"error": "say who is approving this"}), 400
     try:
-        with get_connection() as conn:
+        with get_connection(EXPORT_STATEMENT_TIMEOUT_MS) as conn:
             fp = dbcheck.fingerprint(conn)
     except Exception as e:
-        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+        return jsonify({"error": db_error_text(e, EXPORT_STATEMENT_TIMEOUT_MS)}), 500
 
     # The page sends back the fingerprint it showed. If the schema moved
     # between the two, the person is approving something they did not see.
@@ -3929,6 +3994,54 @@ def map_settings():
     return jsonify(after)
 
 
+def connection_hint(e):
+    """A sentence about what to DO, appended to the database's own words.
+
+    Only for failures whose cause is not guessable from the error text.
+    psycopg2 reports a pg_hba rejection by quoting the client address it
+    was seen as, which is the container's address on the Docker bridge -
+    a number that appears nowhere in this app's settings, so an operator
+    reading it has nothing to act on.
+
+    The rule connect-database.sh writes is scoped to one subnet, which is
+    correct: that is where the container is. But Docker allocates a new
+    subnet when a compose network is recreated, so the rule that worked
+    stops matching, and a Postgres major-version upgrade can replace
+    pg_hba.conf outright. Both arrive as this same error, and the fix for
+    both is to re-run that script - it is idempotent, and it discovers the
+    current subnet rather than assuming the old one.
+    """
+    text = str(e)
+    if "no pg_hba.conf entry" in text:
+        return (
+            "  -  The TAK Server database answered and then refused this "
+            "connection: no pg_hba.conf rule covers that client address, "
+            "user and database together. The address it names is this app's, "
+            "as Postgres sees it - in Docker that is the container's address "
+            "on the bridge network, which changes whenever that network is "
+            "recreated, so a rule added for an earlier subnet no longer "
+            "matches. Re-run ./connect-database.sh on the server: it finds "
+            "the current subnet and adds the matching rule, and it is safe "
+            "to re-run. A Postgres major-version upgrade that replaced "
+            "pg_hba.conf produces the same error and the same fix."
+        )
+    if "password authentication failed" in text:
+        return (
+            "  -  The host and port are right and the database answered; "
+            "only the credentials were rejected. Re-enter the password "
+            "above, or rotate it with ./connect-database.sh "
+            "--reset-password on the server."
+        )
+    if "Connection refused" in text:
+        return (
+            "  -  Nothing answered on that address and port. Either "
+            "Postgres is not listening where this app is looking, or its "
+            "listen_addresses does not include that interface - "
+            "./connect-database.sh reports both."
+        )
+    return ""
+
+
 @app.route("/api/admin/test-connection", methods=["POST"])
 @require_role("admin", api=True)
 def admin_test_connection():
@@ -3963,6 +4076,13 @@ def admin_test_connection():
             host=candidate("db_host"), port=candidate("db_port"),
             dbname=candidate("db_name"), user=candidate("db_user"),
             password=candidate("db_password"), connect_timeout=5,
+            # connect_timeout bounds reaching the server; this bounds the
+            # three probes below. They are tiny, but "tiny query on a sick
+            # server" is exactly the case that used to hold a worker until
+            # gunicorn killed it - and this route exists to be used when
+            # the server is sick. Not get_connection(): that reads the
+            # SAVED settings, and this must test the candidate ones.
+            options=f"-c statement_timeout={BROWSE_STATEMENT_TIMEOUT_MS}",
         )
         # SELECT 1 proves the credentials and the route, and nothing else -
         # it would pass against an empty database, or one whose PostGIS is
@@ -3972,22 +4092,48 @@ def admin_test_connection():
         # reported separately, because they fail for different reasons and
         # have different fixes. A candidate connection is tested here too,
         # so none of this may assume the target is the saved one.
-        notes, ok = [], True
+        # unverified is not the same as ok, and neither is the same as
+        # failed. A probe that RAISED tells us nothing about the thing it
+        # was probing - and reporting that as "Connected" was wrong in the
+        # one direction that matters, because the badge is what an operator
+        # trusts before running an export. Same distinction this codebase
+        # already makes for channels_excluded: unknown is not zero.
+        notes, ok, unverified = [], True, False
         with conn.cursor() as cur:
             cur.execute("SELECT 1;")
-            try:
-                cur.execute("SELECT count(*) FROM pg_extension "
-                            "WHERE extname LIKE 'postgis%';")
-                if not cur.fetchone()[0]:
-                    ok = False
-                    notes.append("PostGIS is not installed on this database - every "
-                                 "map-area query depends on it")
-            except Exception as e:
-                notes.append(f"could not check for PostGIS: {type(e).__name__}: {e}")
-            try:
-                cur.execute("SELECT to_regclass('public.cot_router') IS NOT NULL, "
-                            "has_table_privilege(to_regclass('public.cot_router'), 'SELECT');")
-                present, readable = cur.fetchone()
+
+            def probe(label, statement):
+                """Run one check in its own transaction.
+
+                Its own, because psycopg2 leaves the connection in a failed
+                transaction after an error, so a single raising probe used
+                to make every later one raise too - one real fault arrived
+                as a list of unrelated ones."""
+                try:
+                    cur.execute(statement)
+                    return cur.fetchone()
+                except Exception as e:
+                    notes.append(f"could not check {label}: {type(e).__name__}: {e}")
+                    return None
+                finally:
+                    conn.rollback()
+
+            row = probe("PostGIS", "SELECT count(*) FROM pg_extension "
+                                   "WHERE extname LIKE 'postgis%';")
+            if row is None:
+                unverified = True
+            elif not row[0]:
+                ok = False
+                notes.append("PostGIS is not installed on this database - every "
+                             "map-area query depends on it")
+
+            row = probe("cot_router",
+                        "SELECT to_regclass('public.cot_router') IS NOT NULL, "
+                        "has_table_privilege(to_regclass('public.cot_router'), 'SELECT');")
+            if row is None:
+                unverified = True
+            else:
+                present, readable = row
                 if not present:
                     ok = False
                     notes.append("there is no cot_router table in this database - "
@@ -3996,13 +4142,13 @@ def admin_test_connection():
                     ok = False
                     notes.append("this account cannot SELECT from cot_router - "
                                  "connect-database.sh re-applies the grants")
-            except Exception as e:
-                notes.append(f"could not check cot_router: {type(e).__name__}: {e}")
         conn.close()
-        return jsonify({"ok": ok, "error": "; ".join(notes) if notes and not ok else None,
+        return jsonify({"ok": ok, "unverified": unverified and ok,
+                        "error": "; ".join(notes) if notes and not ok else None,
                         "notes": notes})
     except Exception as e:
-        return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"})
+        return jsonify({"ok": False,
+                        "error": f"{type(e).__name__}: {e}{connection_hint(e)}"})
 
 
 def _parse_github_owner_repo(remote_url):

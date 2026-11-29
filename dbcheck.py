@@ -1077,7 +1077,10 @@ def main(argv=None):
     baseline, baseline_row = load_baseline(sqlite_path)
 
     try:
-        conn = app.get_connection()
+        # The export bound, not the browse one: this runs every statement
+        # an export would send, so it is the same order of work and nobody
+        # is sitting watching a page for it.
+        conn = app.get_connection(app.EXPORT_STATEMENT_TIMEOUT_MS)
     except Exception as e:
         print(f"\nCould not connect to the TAK Server database: {_err(e)}")
         text = str(e).lower()
