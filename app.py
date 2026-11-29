@@ -4013,17 +4013,28 @@ def connection_hint(e):
     """
     text = str(e)
     if "no pg_hba.conf entry" in text:
+        # Both causes, not just one. The first version of this named only a
+        # superseded subnet, which presumes a rule once existed - and sent
+        # a real install looking for a stale line that was never there,
+        # because connect-database.sh had not added one. It also pointed at
+        # /etc/postgresql without saying that is a guess.
         return (
             "  -  The TAK Server database answered and then refused this "
             "connection: no pg_hba.conf rule covers that client address, "
-            "user and database together. The address it names is this app's, "
-            "as Postgres sees it - in Docker that is the container's address "
-            "on the bridge network, which changes whenever that network is "
-            "recreated, so a rule added for an earlier subnet no longer "
-            "matches. Re-run ./connect-database.sh on the server: it finds "
-            "the current subnet and adds the matching rule, and it is safe "
-            "to re-run. A Postgres major-version upgrade that replaced "
-            "pg_hba.conf produces the same error and the same fix."
+            "user and database together. The address it names is this "
+            "app's, as Postgres sees it - in Docker, the container's "
+            "address on the bridge network. So either no rule was ever "
+            "added for it, or one was added for a Docker subnet this app no "
+            "longer uses, since Docker gives a project's network a new "
+            "subnet whenever that network is recreated. Re-run "
+            "./connect-database.sh on the server either way: it finds the "
+            "current subnet, and it is safe to re-run. To look first, "
+            "\"sudo -u postgres psql -c 'SHOW hba_file;'\" names the file "
+            "Postgres is actually reading - not necessarily the one under "
+            "/etc/postgresql - and grepping that file for the user named "
+            "above shows whether any rule for this app exists at all. A "
+            "major-version upgrade that replaced pg_hba.conf gives the same "
+            "error and the same fix."
         )
     if "password authentication failed" in text:
         return (

@@ -151,6 +151,47 @@ add_manual_step() {
     manual_steps="$manual_steps
 $1"
 }
+
+# Which pg_hba.conf rules this script wrote for a Docker subnet the app
+# has since moved off. Prints "<line number><TAB><the rule>" for each.
+#
+# Reads the file on STDIN rather than opening it, so deciding what counts
+# as superseded is a pure function of text: it needs no sudo, no Postgres
+# and no Docker, and can therefore be tested directly. The caller does
+# the privileged read.
+#
+# Why this is needed at all: Docker gives a project's network a new subnet
+# whenever that network is recreated, so on a host running several stacks
+# the range named in an older rule can later be handed to a different
+# project. The rule then grants that project's containers the right to
+# ATTEMPT authentication as this role against this database - still
+# password-gated, so not an open door, but reach nobody intended and
+# nothing that would ever show up as a failure.
+#
+# Deliberately narrow, because the cost of a false positive is somebody
+# else's configuration:
+#   - only the exact five-field shape this script writes is considered
+#     (host <db> <role> <cidr> <method>), so a hand-written entry with
+#     extra options such as clientcert is never touched;
+#   - only this role and this database, never 'all';
+#   - never loopback, which a side-by-side install adds and may still
+#     depend on;
+#   - never the subnet currently in use;
+#   - already-commented lines do not match, so this is idempotent.
+stale_hba_lines() {
+    local db="$1" role="$2" keep="$3"
+    # No match is the normal case and exits 1, which `set -e` would turn
+    # into an aborted run - hence the `|| true`.
+    { grep -nE "^host[[:space:]]+${db}[[:space:]]+${role}[[:space:]]+[0-9a-fA-F.:/]+[[:space:]]+[^[:space:]]+[[:space:]]*$" || true; } \
+        | while IFS= read -r hit; do
+            [ -n "$hit" ] || continue
+            local cidr
+            cidr="$(printf '%s\n' "${hit#*:}" | awk '{print $4}')"
+            [ "$cidr" = "$keep" ] && continue
+            case "$cidr" in 127.0.0.1/32 | ::1/128) continue ;; esac
+            printf '%s\t%s\n' "${hit%%:*}" "${hit#*:}"
+        done
+}
 # Reminders that are NOT declined steps and do not block the connection
 # (e.g. log out and back in for a group to apply). Printed under their own
 # heading so they never read as "you chose to skip this".
@@ -505,8 +546,14 @@ if [ -z "$method" ]; then
 fi
 hba_line="host    $db             $role       $subnet          $method"
 hba_note="checked/updated ($hba_file)"
+# Whether the rule for the subnet in use right now is actually in the
+# file. The pruning below refuses to run unless it is: commenting the old
+# rule out while the new one is missing would take a working connection
+# away, which is the opposite of the point.
+hba_current=false
 if sudo grep -qE "^host[[:space:]]+$db[[:space:]]+$role[[:space:]]+$subnet[[:space:]]+" "$hba_file" 2>/dev/null; then
     echo "    Already present, nothing to add."
+    hba_current=true
 elif confirm_step "Add this line to $hba_file and reload Postgres?  ($hba_line)"; then
     echo "    Adding: $hba_line"
     if [ "$dry_run" = true ]; then
@@ -514,6 +561,7 @@ elif confirm_step "Add this line to $hba_file and reload Postgres?  ($hba_line)"
     else
         echo "$hba_line" | sudo tee -a "$hba_file" >/dev/null
         run pg_psql -c "SELECT pg_reload_conf();"
+        hba_current=true
     fi
 else
     hba_note="SKIPPED at your request"
@@ -521,6 +569,35 @@ else
     add_manual_step "pg_hba.conf - append this line to $hba_file, then reload:
     $hba_line
     sudo -u postgres psql -c \"SELECT pg_reload_conf();\""
+fi
+
+# A rule left behind for a subnet this app no longer uses. Commented out
+# rather than deleted: this is somebody's configuration file, the original
+# text stays readable beside the reason, and putting it back is one edit.
+if [ "$install_mode" = docker ] && [ -n "$subnet" ] && [ "$hba_current" = true ]; then
+    stale="$(sudo cat "$hba_file" | stale_hba_lines "$db" "$role" "$subnet")"
+    if [ -n "$stale" ]; then
+        echo "    Rules for a subnet this app no longer uses:"
+        printf '%s\n' "$stale" | while IFS="$(printf '\t')" read -r num text; do
+            echo "      line $num: $text"
+        done
+        if confirm_step "Comment out the superseded rule(s) above?  (the new one is already in place)"; then
+            # By line number, so no part of the original text has to be
+            # escaped into a regex. Prefixing does not renumber anything,
+            # so the numbers stay valid as the loop goes.
+            for num in $(printf '%s\n' "$stale" | cut -f1); do
+                run sudo sed -i "${num}s|^|# superseded $(date +%F) by connect-database.sh, this app now uses $subnet: |" "$hba_file"
+            done
+            run pg_psql -c "SELECT pg_reload_conf();"
+            hba_note="$hba_note; superseded rule(s) commented out"
+        else
+            echo "    Left in place."
+            add_manual_step "pg_hba.conf - these rules name a Docker subnet this app
+    no longer uses. Comment them out in $hba_file, then reload:
+$(printf '%s\n' "$stale" | while IFS="$(printf '\t')" read -r num text; do echo "    line $num: $text"; done)
+    sudo -u postgres psql -c \"SELECT pg_reload_conf();\""
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------

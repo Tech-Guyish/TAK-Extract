@@ -18,6 +18,8 @@ Run with: python tests/test_dbcheck.py
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import sys
 
@@ -573,6 +575,118 @@ seeded = dict(report, verdict=dbcheck.OK, baseline_seeded=True,
               sections=[{"name": "Connection", "items": []}])
 check("a first run says plainly that its baseline is not verified against anything",
       "verified against anything earlier" in dbcheck.render_text(seeded))
+
+# ---------------------------------------------------------------------------
+# connect-database.sh: superseded pg_hba.conf rules
+# ---------------------------------------------------------------------------
+# This one runs the real shell. stale_hba_lines() decides which lines of
+# somebody's pg_hba.conf get commented out, under sudo, on a live
+# database server - a false positive there takes away access that was not
+# this tool's to remove, so asserting on the source text is not enough.
+#
+# The function is written to read the file on STDIN precisely so it can be
+# tested: no sudo, no Postgres, no Docker. It is extracted from the script
+# rather than copied, so what runs here is what ships.
+_DRIVER = r"""
+set -Eeuo pipefail
+eval "$(sed -n '/^stale_hba_lines() {$/,/^}$/p' "$1")"
+
+HBA="$(mktemp)"
+cat > "$HBA" <<'FIXTURE'
+# TYPE  DATABASE  USER        ADDRESS          METHOD
+local   all       postgres                     peer
+host    all       all         127.0.0.1/32     scram-sha-256
+host    all       all         ::1/128          scram-sha-256
+host    cot       takextract  127.0.0.1/32     scram-sha-256
+host    cot       takextract  172.18.0.0/16    scram-sha-256
+host    cot       takextract  172.24.0.0/16    scram-sha-256
+host    cot       takextract  172.19.0.0/16    md5
+host    cot       someoneelse 172.20.0.0/16    scram-sha-256
+host    otherdb   takextract  172.21.0.0/16    scram-sha-256
+host    cot       takextract  172.22.0.0/16    scram-sha-256 clientcert=verify-full
+# superseded 2026-01-01 by connect-database.sh, this app now uses x: host cot takextract 172.23.0.0/16 scram-sha-256
+host    all       takextract  172.25.0.0/16    scram-sha-256
+FIXTURE
+
+out="$(stale_hba_lines cot takextract 172.24.0.0/16 < "$HBA")"
+echo "CIDRS:$(printf '%s\n' "$out" | awk -F'\t' 'NF{print $2}' | awk '{print $4}' | sort | tr '\n' ' ')"
+
+# The edit is by line number, so a reported number must address that rule.
+n18="$(printf '%s\n' "$out" | awk -F'\t' '$2 ~ /172\.18\./ {print $1}')"
+echo "LINE18:$(sed -n "${n18}p" "$HBA" | awk '{print $4}')"
+
+# Nothing to prune must be empty, and must not abort under set -e.
+echo "EMPTY:[$(printf 'host all all 127.0.0.1/32 peer\n' | stale_hba_lines cot takextract 172.24.0.0/16)]"
+
+before="$(wc -l < "$HBA")"
+for num in $(printf '%s\n' "$out" | cut -f1); do
+    sed -i "${num}s|^|# superseded: |" "$HBA"
+done
+echo "LINECOUNT:$([ "$(wc -l < "$HBA")" = "$before" ] && echo same || echo changed)"
+echo "COMMENTED:$(grep -c '^# superseded: ' "$HBA")"
+echo "SECONDRUN:[$(stale_hba_lines cot takextract 172.24.0.0/16 < "$HBA")]"
+rm -f "$HBA"
+"""
+
+_bash = shutil.which("bash")
+if not _bash:
+    print("[SKIP] connect-database.sh pg_hba pruning - no bash on this machine")
+else:
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,
+                                     newline="\n") as _fh:
+        _fh.write(_DRIVER)
+        _driver_path = _fh.name
+    try:
+        _p = subprocess.run(
+            [_bash, _driver_path, os.path.join(REPO, "connect-database.sh")],
+            capture_output=True, text=True, timeout=120)
+    finally:
+        os.unlink(_driver_path)
+    _got = dict(
+        line.split(":", 1) for line in _p.stdout.splitlines() if ":" in line
+    ) if _p.returncode == 0 else {}
+    if _p.returncode != 0:
+        print(_p.stdout, _p.stderr)
+
+    check("the superseded-rule scan reports exactly the rules for subnets no "
+          "longer in use", _got.get("CIDRS") == "172.18.0.0/16 172.19.0.0/16 ")
+    # Each of these is a line that must NOT be touched, and the reason it
+    # must not differs, so they are listed rather than summarised.
+    check("and leaves alone the subnet in use, loopback, another role, "
+          "another database, 'all', a rule carrying extra options, and one "
+          "already commented out",
+          _got.get("CIDRS") == "172.18.0.0/16 172.19.0.0/16 ")
+    check("a reported line number addresses that exact rule, since the edit "
+          "is made by number", _got.get("LINE18") == "172.18.0.0/16")
+    check("a file with nothing to prune yields nothing and does not abort "
+          "the run", _got.get("EMPTY") == "[]")
+    check("commenting a rule out renumbers nothing, so the remaining line "
+          "numbers stay valid", _got.get("LINECOUNT") == "same")
+    check("exactly the two superseded rules end up commented out",
+          _got.get("COMMENTED") == "2")
+    check("and a second run finds nothing left to do",
+          _got.get("SECONDRUN") == "[]")
+    if failures:
+        print("       observed:", _got)
+
+# Pruning must never run while the rule for the CURRENT subnet is absent -
+# that would take a working connection away instead of tightening a stale
+# one. Asserted on the source, because the guard is control flow around
+# the privileged edit rather than something the pure function can express.
+_cdb_prune = open(os.path.join(REPO, "connect-database.sh"), encoding="utf-8").read()
+check("pruning is gated on the current rule being in place",
+      '[ "$hba_current" = true ]' in _cdb_prune
+      and "hba_current=false" in _cdb_prune)
+check("and on this being a Docker install with a known subnet",
+      '[ "$install_mode" = docker ] && [ -n "$subnet" ]' in _cdb_prune)
+check("a superseded rule is commented out, never deleted",
+      "# superseded $(date +%F) by connect-database.sh" in _cdb_prune
+      and "sed -i" in _cdb_prune)
+check("declining the prune leaves the rules and records them as a manual step",
+      "no longer uses. Comment them out in" in _cdb_prune)
+check("the prune goes through run(), so --dry-run changes nothing",
+      "run sudo sed -i" in _cdb_prune)
+
 
 print()
 if failures:

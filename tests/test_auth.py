@@ -1620,7 +1620,14 @@ hint = app.connection_hint(Exception(
     'no pg_hba.conf entry for host "172.24.0.2", user "takextract", '
     'database "cot", no encryption'))
 assert 'connect-database.sh' in hint, hint
-assert 'recreated' in hint, hint
+# BOTH causes have to be named. Naming only the superseded subnet presumes
+# a rule once existed, and sent a real install hunting for a stale line
+# that had never been written.
+assert 'no rule was ever added' in hint, hint
+assert 'no longer uses' in hint and 'recreated' in hint, hint
+# And it must not assert where the file is. The path under /etc/postgresql
+# is a guess; SHOW hba_file is the answer.
+assert 'SHOW hba_file' in hint, hint
 assert app.connection_hint(Exception('password authentication failed for user "x"'))
 assert app.connection_hint(Exception('Connection refused'))
 # Anything else gets no invented advice.
