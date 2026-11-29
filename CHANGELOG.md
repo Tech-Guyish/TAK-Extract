@@ -7,6 +7,12 @@ at v0.4.0 — entries before that predate it and carry no version number.
 
 ### Unreleased
 
+(nothing yet)
+
+---
+
+### v1.22.1 (BETA) — 2026-11-28
+
 - 🔒 `Hardening` - **`connect-database.sh` retires the `pg_hba.conf` rule it previously wrote for a Docker subnet the app has moved off.** It scopes each rule to one subnet, which is correct — that is where the container is — but Docker gives a project's network a new subnet whenever that network is recreated, so on a host running several stacks the range named in an older rule can later be handed to a different project. The rule then lets *that* project's containers attempt authentication as this role against this database: still password-gated, so not an open door, but reach nobody intended and nothing that would ever surface as a failure. Superseded rules are now listed and **commented out, never deleted** — the original text stays readable beside the reason, and restoring one is a single edit. Deliberately narrow, because the cost of a false positive is somebody else's configuration: only the exact five-field shape this script writes is considered, only this role and this database, never `all`, never loopback (a side-by-side install adds one and may still depend on it), and never the subnet currently in use. It asks first like every other change to the host, records the rules as a manual step if declined, changes nothing under `--dry-run`, and refuses to run at all unless the rule for the current subnet is already in place — commenting the old one out while the new one is missing would take a working connection away rather than tighten a stale one.
 - 🐛 `Bug Fix` - **A refused connection no longer names only one of the two reasons it can be refused.** The hint added in v1.22.0 said a rule had been added for an earlier subnet and no longer matched — which presumes a rule once existed. On an install where `connect-database.sh` had never added one, that sent the reader hunting for a stale line that was never there. It now names both possibilities, never added or superseded, and stops implying where the file is: the path under `/etc/postgresql` is a guess, so it gives `sudo -u postgres psql -c 'SHOW hba_file;'` as the way to find the file Postgres is actually reading, and says that grepping it for the user shows whether any rule for this app exists at all. Found by using it.
 
