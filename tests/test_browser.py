@@ -685,6 +685,104 @@ try:
               body.get("include_feed_shapes") is False, body.get("include_feed_shapes"))
         check("the fields keep their values after an export attempt",
               pg.input_value("#caseId") == "CASE-0001" and pg.input_value("#exportedFor") == "Det. Example")
+        # ---- the channel filter has to outlive a re-read -------------------
+        # A rectangle is drawn, both case fields are filled and /api/package
+        # is captured, so this is the real export path.
+        #
+        # Two bugs lived here, and both ended with an export covering
+        # channels the operator had switched off while channels_excluded
+        # recorded nothing, because app.py computes that disclosure from
+        # what the page sent:
+        #
+        #   1. renderChannelList() rebuilt every button SELECTED, and
+        #      fetchChannels() runs on clear-area, draw-rectangle,
+        #      start-changed and end-changed. So deselecting a channel and
+        #      then nudging the box put every channel back.
+        #   2. the selection was read out of the DOM, and a failed read
+        #      replaces the checklist with error text - after which
+        #      querySelectorAll found nothing and the page reported "no
+        #      filter at all".
+        CHANS = ('[{"bitpos":1,"name":"Blue"},{"bitpos":2,"name":"Red"},'
+                 '{"bitpos":3,"name":"Operations"}]')
+        chan_fail = {"on": False}
+
+        def _chans(r):
+            if chan_fail["on"]:
+                r.fulfill(status=200, body='{"error":"stubbed channel failure"}',
+                          headers={"Content-Type": "application/json"})
+            else:
+                r.fulfill(status=200, body=CHANS,
+                          headers={"Content-Type": "application/json"})
+
+        pg.unroute("**/api/channels")
+        pg.route("**/api/channels", _chans)
+
+        def nudge_window(minutes):
+            """Change the end time - one of the four things that re-reads
+            the channel list in normal use."""
+            end = pg.input_value("#end")
+            base = end[:-2] + ("%02d" % (minutes % 60))
+            pg.fill("#end", base)
+            pg.dispatch_event("#end", "change")
+            pg.wait_for_timeout(1200)
+
+        nudge_window(11)
+        names = pg.locator("#channelCheckboxes").inner_text()
+        check("the channel checklist loads the channels for the window",
+              "Blue" in names and "Red" in names and "Operations" in names,
+              names[:120])
+
+        pg.locator('.channelToggle[data-bitpos="1"]').click()
+        pg.wait_for_timeout(300)
+        check("switching a channel off marks it unselected",
+              pg.get_attribute('.channelToggle[data-bitpos="1"]', "aria-pressed") == "false")
+
+        # The regression: re-read the list the way an ordinary box nudge or
+        # time change does, and the exclusion must still be there.
+        nudge_window(12)
+        check("a channel switched off stays off when the list is read again, "
+              "instead of every channel being quietly put back",
+              pg.get_attribute('.channelToggle[data-bitpos="1"]', "aria-pressed") == "false"
+              and pg.evaluate("() => currentChannelSelection()") == [2, 3],
+              pg.evaluate("() => currentChannelSelection()"))
+
+        sent.clear()
+        pg.locator("#generateBtn").click(); pg.wait_for_timeout(900)
+        body = json.loads(sent[0].post_data) if sent else {}
+        check("and the export request carries only the channels still on",
+              len(sent) == 1 and body.get("channels") == [2, 3], body.get("channels"))
+
+        # Now the read fails. The exclusion cannot be expressed, so the
+        # export is refused rather than sent without a filter.
+        chan_fail["on"] = True
+        nudge_window(13)
+        sent.clear()
+        pg.locator("#generateBtn").click(); pg.wait_for_timeout(900)
+        msg = pg.locator("#exportResult").inner_text()
+        check("when the channel list cannot be read, an export with channels "
+              "switched off is refused rather than sent covering all of them",
+              not sent and "held back" in msg, (len(sent), msg[:160]))
+        check("and the page says so next to the button, not only in the "
+              "channel box",
+              not pg.locator("#channelFilterWarning").is_hidden()
+              and "cannot be applied" in pg.locator("#channelFilterWarning").inner_text(),
+              pg.locator("#channelFilterWarning").inner_text()[:160])
+
+        # It recovers: the list comes back, the exclusion is still the
+        # operator's, and the export goes out filtered.
+        chan_fail["on"] = False
+        nudge_window(14)
+        sent.clear()
+        pg.locator("#generateBtn").click(); pg.wait_for_timeout(900)
+        body = json.loads(sent[0].post_data) if sent else {}
+        check("once the list loads again the same exclusion applies and the "
+              "export goes out filtered",
+              len(sent) == 1 and body.get("channels") == [2, 3]
+              and pg.locator("#channelFilterWarning").is_hidden(),
+              body.get("channels"))
+
+        check("no JavaScript errors across the channel-filter checks", not errors, errors)
+
         check("no JavaScript errors across the Generate checks", not errors, errors)
         pg.unroute("**/api/package")
         pg.unroute("**/api/trails"); pg.unroute("**/api/count"); pg.unroute("**/api/channels")

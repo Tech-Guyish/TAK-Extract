@@ -234,6 +234,16 @@
         .sideBySide { display: flex; gap: var(--space-4); flex-wrap: wrap; align-items: stretch;
                       max-width: var(--content-width); margin-left: auto; margin-right: auto; }
         .sideBySide > * { flex: 1 1 320px; }
+        /* An exclusion that cannot currently be applied. Not an error -
+           nothing is broken and nothing was lost - but an export is being
+           held back, so it has to be visible without being alarming. */
+        .warnNote {
+            margin: 0.5rem 0 0; padding: 0.5rem 0.6rem;
+            border-left: 3px solid var(--risk, #b58900);
+            background: var(--box-bg, rgba(0,0,0,.04));
+            font-size: 0.9rem;
+        }
+        .warnNote[hidden] { display: none; }
         #channelCheckboxes {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
@@ -530,6 +540,7 @@ Map objects        : 0</div>
             Draw an area and set a time window to see available channels.
         </div>
         <button id="channelsAllNoneBtn" type="button">Select all</button>
+        <p class="warnNote" id="channelFilterWarning" hidden></p>
     </div>
 
     <div class="panel" id="fileSelectionPanel">
@@ -882,18 +893,57 @@ Map objects        : 0</div>
             };
         }
 
-        // Null means "channel list never loaded" - no filter, matching the
-        // server's own default. Once loaded, always returns the currently
-        // selected bitpos values (all of them, unless the operator excluded
-        // some), the same "send everything currently selected" pattern the
-        // file checklist already uses.
+        // Which channels this area and window hold, and which of them the
+        // operator has switched off. Two separate facts, and the second is
+        // NOT a property of the data: it is a decision, and it has to
+        // outlive every re-read of the first.
+        //
+        // Both used to be read off the DOM, which made them the same fact
+        // and lost the decision twice over. renderChannelList() rebuilds
+        // every button selected, and fetchChannels() runs on all four of
+        // clear-area, draw-rectangle, start-changed and end-changed - so
+        // deselecting a channel and then nudging the box silently put every
+        // channel back. And on a failed read the checklist is replaced by
+        // error text, after which querySelectorAll found nothing and this
+        // function reported "no filter at all".
+        //
+        // Both paths ended the same way: an export covering channels the
+        // operator had excluded, with channels_excluded recording nothing,
+        // because app.py computes that disclosure from what was sent.
+        var channelsAvailable = null;   // null = not read for this window
+        var channelOff = {};            // bitpos -> true when excluded
+
+        function anyChannelExcluded() {
+            for (var k in channelOff) {
+                if (channelOff[k]) { return true; }
+            }
+            return false;
+        }
+
+        // True when an exclusion is set but the list it applies to is not
+        // known - a transient read failure, usually. The filter cannot be
+        // expressed, so the export must not proceed: sending nothing is
+        // what quietly widened it before.
+        function channelFilterUnresolved() {
+            return channelsAvailable === null && anyChannelExcluded();
+        }
+
+        // Null means "no filter", which is the server's own default for an
+        // absent key. An explicit empty array is different and deliberate -
+        // the operator saying "none", honoured as zero rows.
+        //
+        // With the list known this returns every kept bitpos even when that
+        // is all of them, which is what the page has always sent. It is not
+        // the same request as sending nothing: channel_where_clause() builds
+        // a WHERE clause for an explicit list and none for an absent key, so
+        // collapsing "all selected" to null would change queries.sql - and
+        // queries.sql is what a re-check re-runs. Only the two paths that
+        // were wrong change here.
         function currentChannelSelection() {
-            var buttons = document.querySelectorAll('.channelToggle');
-            if (!buttons.length) { return null; }
-            return Array.prototype.map.call(
-                document.querySelectorAll('.channelToggle.selected'),
-                function (b) { return parseInt(b.dataset.bitpos, 10); }
-            );
+            if (!channelsAvailable || !channelsAvailable.length) { return null; }
+            return channelsAvailable
+                .map(function (c) { return Number(c.bitpos); })
+                .filter(function (bitpos) { return !channelOff[bitpos]; });
         }
 
         // ---- Record count preview -------------------------------------------
@@ -1060,6 +1110,11 @@ Map objects        : 0</div>
 
         function renderChannelList(list) {
             var box = document.getElementById('channelCheckboxes');
+            // Recorded before the early return below: "this window holds no
+            // channels" is a read that succeeded, not a read that failed,
+            // and currentChannelSelection() has to be able to tell those
+            // apart.
+            channelsAvailable = list;
             if (!list.length) {
                 box.className = 'muted';
                 box.textContent = 'No channels found for this area and time window.';
@@ -1073,13 +1128,19 @@ Map objects        : 0</div>
             // coerced through Number() for the same reason, even though it
             // should always already be a plain integer from the database.
             box.innerHTML = list.map(function (c) {
-                return '<button type="button" class="channelToggle selected" aria-pressed="true" data-bitpos="' +
+                // Selected unless the operator switched this one off. Not
+                // hardcoded as selected: this function runs again on every
+                // box nudge and every time change, and hardcoding it threw
+                // the exclusion away on each one.
+                var off = channelOff[Number(c.bitpos)];
+                return '<button type="button" class="channelToggle' +
+                       (off ? '' : ' selected') + '" aria-pressed="' +
+                       (off ? 'false' : 'true') + '" data-bitpos="' +
                        Number(c.bitpos) + '">' + esc(c.name) + '</button>';
             }).join('');
-            // Every channel starts selected (see the "selected" class
-            // above) - the combined button's own label needs to catch up
-            // to that on every fresh render, not just when a toggle or the
-            // button itself changes something.
+            // The combined button's own label needs to catch up to what was
+            // just rendered on every fresh render, not just when a toggle or
+            // the button itself changes something.
             updateChannelsAllNoneBtn();
         }
 
@@ -1093,6 +1154,25 @@ Map objects        : 0</div>
                 return b.classList.contains('selected');
             });
             document.getElementById('channelsAllNoneBtn').textContent = allSelected ? 'Select none' : 'Select all';
+        }
+
+        // An exclusion that cannot currently be applied is worth saying
+        // next to the button, not only in the channel box the operator has
+        // probably scrolled past.
+        function reportChannelFilterState() {
+            var note = document.getElementById('channelFilterWarning');
+            if (!note) { return; }
+            if (channelFilterUnresolved()) {
+                note.textContent = 'Channels you switched off cannot be '
+                    + 'applied until the channel list loads again, so an '
+                    + 'export is held back rather than quietly covering '
+                    + 'every channel. Adjust the area or the window to '
+                    + 'retry.';
+                note.hidden = false;
+            } else {
+                note.textContent = '';
+                note.hidden = true;
+            }
         }
 
         function fetchChannels() {
@@ -1113,21 +1193,29 @@ Map objects        : 0</div>
             .then(function (r) { return r.json(); })
             .then(function (data) {
                 if (data.error) {
+                    channelsAvailable = null;
                     box.className = 'muted';
                     box.textContent = 'Error: ' + data.error;
+                    reportChannelFilterState();
                     return;
                 }
                 renderChannelList(data);
+                reportChannelFilterState();
             })
             .catch(function (err) {
+                channelsAvailable = null;
                 box.className = 'muted';
                 box.textContent = 'Could not load channels: ' + err;
+                reportChannelFilterState();
             });
         }
 
         document.getElementById('channelCheckboxes').addEventListener('click', function (e) {
             if (e.target.classList.contains('channelToggle')) {
-                setToggled(e.target, !e.target.classList.contains('selected'));
+                var on = !e.target.classList.contains('selected');
+                setToggled(e.target, on);
+                // The button is the view; this is the record of the choice.
+                channelOff[parseInt(e.target.dataset.bitpos, 10)] = !on;
                 updateChannelsAllNoneBtn();
                 fetchCounts();
             }
@@ -1137,7 +1225,10 @@ Map objects        : 0</div>
             var allSelected = toggles.length > 0 && Array.prototype.every.call(toggles, function (b) {
                 return b.classList.contains('selected');
             });
-            toggles.forEach(function (b) { setToggled(b, !allSelected); });
+            toggles.forEach(function (b) {
+                setToggled(b, !allSelected);
+                channelOff[parseInt(b.dataset.bitpos, 10)] = allSelected;
+            });
             updateChannelsAllNoneBtn();
             fetchCounts();
         });
@@ -1669,6 +1760,20 @@ Map objects        : 0</div>
                     ? 'Enter the Case / Incident this export is for.'
                     : 'Enter who this export is for (Exported For).';
                 (!caseId ? caseField : forField).focus();
+                return;
+            }
+
+            // Refused, not widened. The operator excluded channels and
+            // the list those exclusions refer to is not currently known, so
+            // there is no way to send the filter - and sending none is
+            // exactly how an export used to end up covering everything with
+            // channels_excluded recording nothing.
+            if (channelFilterUnresolved()) {
+                resultBox.textContent =
+                    'The channel list could not be read, so the channels you '
+                    + 'switched off cannot be applied. Adjust the area or the '
+                    + 'time window to load it again - this export is held '
+                    + 'back rather than quietly covering every channel.';
                 return;
             }
 
